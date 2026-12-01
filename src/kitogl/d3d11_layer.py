@@ -112,6 +112,7 @@ class D3D11VideoLayer(_gui.QWindow):
         self._text_only = self._snapshot_active = False
         self._snapshot = None
         self._snapshot_text_only = False
+        self._snapshot_overlay = False  # the retained scene is the stills of a mix whose video stays live
         self._last = None
         self._notify = False
         self.first_frame_prepared = False
@@ -130,6 +131,7 @@ class D3D11VideoLayer(_gui.QWindow):
         self._previous = None
         self._epoch = None
         self._refresh_count = 0
+        self._refresh_fraction = 0.0
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setTimerType(Qt.PreciseTimer)
@@ -212,29 +214,69 @@ class D3D11VideoLayer(_gui.QWindow):
 
     @property
     def snapshot_video(self):
-        return self._snapshot is not None and self._snapshot_text_only
+        """True when the retained scene is drawn over a live video (the caller keeps that video's source)."""
+        return self._snapshot is not None and (self._snapshot_text_only or self._snapshot_overlay)
 
     def capture_scene(self):
+        """Retains what the screen shows now as the source of the next transition; False to start from whole scenes.
+
+        With a video on one side, only the still contributions are retained (Logo, Black, text, with their coverage
+        as alpha) and the video stays live underneath, as GLVideoLayer does: a full snapshot froze the video on one
+        picture for the whole next transition, and starting from whole scenes made the half-mixed picture jump.
+        """
         if self.broken or self._device is None or self._last is None:
             return False
         try:
             last = self._last
             text_only = last.text_only and last.destination.picture is not None
-            prefix = "text-snapshot" if text_only else "snapshot"
-            slot = prefix + ("-b" if self._snapshot == prefix + "-a" else "-a")
+            live_source = last.amount < 1.0 and last.source.picture is not None
+            live_destination = last.destination.picture is not None
+            if live_source and live_destination and not text_only:
+                return False  # two moving videos: one of them would be frozen
+            overlay = (live_source or live_destination) and not text_only
+            if overlay and last.effect == 2:
+                return False  # a push moves the video too: the retained still would not line up with it
+            prefix = "text-snapshot" if text_only else "overlay" if overlay else "snapshot"
+            # Until the next Present, repeated captures still read the same on-screen composition.
+            slot = prefix + ("-b" if last.source.snapshot == prefix + "-a" else "-a")
             target = self._device.scene_target(slot)
             if text_only:
                 self._device.bind(target, clear=True)
                 self._device.mix_text(last.source, last.destination, last.amount, last.effect,
                                       last.direction, last.softness)
+            elif overlay:
+                self._draw_overlay(last, target)
             else:
                 self._draw(last, target)
             self._snapshot = slot
             self._snapshot_text_only = text_only
+            self._snapshot_overlay = overlay
             return True
         except Exception:
             _LOG.warning("Direct3D scene capture failed", exc_info=True)
             return False
+
+    def _draw_overlay(self, composition, target):
+        """Draws `composition` with its video left transparent (premultiplied alpha) into `target`."""
+        device = self._device
+        sides = []
+        for index, scene in enumerate((composition.source, composition.destination)):
+            side = device.scene_target(f"overlay-side-{index}")
+            if scene.picture is not None:
+                device.bind(side, clear=True)  # transparent where the video is
+                if scene.snapshot is not None:
+                    device.draw_view(device.scene_target(scene.snapshot).view, blend=True)
+                device.draw_image(scene.image, scene.ink, blend=True)
+            else:
+                device.bind(side, clear=True, opaque=True)  # a still covers the screen, black included
+                self._draw_scene(scene)
+            sides.append(side)
+        device.bind(target, clear=True)
+        device.mix(sides[0], sides[1], composition.amount, composition.effect, composition.direction,
+                   composition.softness)
+        for index in range(len(sides)):
+            # Only the mix above reads them: two screen-sized textures (66 MB at 4K) are not kept for the next one.
+            device.drop_target(f"overlay-side-{index}")
 
     def _composition(self):
         picture = None if self._static or self._source is None else self._source()
@@ -249,8 +291,15 @@ class D3D11VideoLayer(_gui.QWindow):
         amount = eased(self._clock())
         spec = self._spec
         snapshot = self._snapshot if self._snapshot_active else None
-        source_scene = Scene(snapshot=snapshot) if snapshot else (
-            Scene(source, *self._outgoing_text) if source is not None else Scene(image=self._scene_image))
+        if snapshot and self._snapshot_overlay:
+            # The retained stills over the video that was moving under them: the outgoing player, or the same video
+            # as the destination when the interrupted transition is uncovering it again.
+            source_scene = Scene(source if source is not None else picture, snapshot=snapshot)
+        elif snapshot:
+            source_scene = Scene(snapshot=snapshot)
+        else:
+            source_scene = (Scene(source, *self._outgoing_text) if source is not None
+                            else Scene(image=self._scene_image))
         kind = 1 if spec.kind == "wipe" else 2 if spec.kind == "push" else 0
         return Composition(destination, source_scene, amount, kind, DIRECTIONS[spec.direction], spec.softness,
                            self._text_only and (snapshot is None or self._snapshot_text_only))
@@ -258,7 +307,9 @@ class D3D11VideoLayer(_gui.QWindow):
     def _draw_scene(self, scene):
         device = self._device
         if scene.snapshot is not None:
-            device.draw_view(device.scene_target(scene.snapshot).view)
+            if scene.picture is not None:  # a retained overlay goes over its live video
+                device.draw_video(scene.picture)
+            device.draw_view(device.scene_target(scene.snapshot).view, blend=scene.picture is not None)
         else:
             if scene.picture is not None:
                 device.draw_video(scene.picture)
@@ -296,6 +347,7 @@ class D3D11VideoLayer(_gui.QWindow):
     def _reset_clock(self):
         self._epoch = self._previous = None
         self._refresh_count = 0
+        self._refresh_fraction = 0.0
 
     def _prepare_device(self):
         if self._device is None:
@@ -322,7 +374,7 @@ class D3D11VideoLayer(_gui.QWindow):
         except Exception:
             self._fail()
 
-    def _startup_ready(self, now, previous, refresh):
+    def _startup_ready(self, now, refreshes):
         if not self.first_frame_prepared:
             return True
         if not self._vsync:
@@ -330,10 +382,10 @@ class D3D11VideoLayer(_gui.QWindow):
             return True
         if self._startup_started is None:
             self._startup_started = now
-        # DXGI can take several refreshes to establish a visible flip chain. Repeat the
-        # first picture until two intervals are regular. Bound the hold on a slow display.
-        interval = 0 if previous is None else (now - previous) * refresh
-        self._startup_intervals = self._startup_intervals + 1 if 0.5 <= interval <= 1.5 else 0
+        elif refreshes:
+            # Count actual output intervals, ignoring presents that fall within the same interval.
+            self._startup_intervals = self._startup_intervals + 1 if refreshes == 1 else 0
+        # Let the flip chain settle for two regular intervals, with a bound on a slow display.
         if self._startup_intervals < 2 and now - self._startup_started < 0.3:
             return False
         self.first_frame_prepared = False
@@ -351,10 +403,29 @@ class D3D11VideoLayer(_gui.QWindow):
                 return
             if not self._try_exclusive():
                 self._prepare_device()  # refused for good: a composed swap chain on the child window
+            elif self._device.exclusive and not self._device.is_exclusive():
+                self._fall_back_to_composed(lost="another window took the screen")
+                self._prepare_device()
+            # Composed, the swap chain is paced by the desktop compositor, not by the monitor it is on: wait for that
+            # monitor's vertical blank instead. Exclusive, Present itself waits for it.
+            locked = self._vsync and (self._device.exclusive or self._device.wait_for_vblank())
             now = time.perf_counter()
             previous = self._previous
             if self._vsync:
-                refreshes = 1 if self._previous is None else max(1, round((now - self._previous) * refresh))
+                refreshes = 1
+                if previous is not None:
+                    elapsed_refreshes = (now - previous) * refresh
+                    if locked:
+                        # Paced by the vertical blank: the elapsed time is a whole number of refreshes plus jitter,
+                        # and the monitor is never exactly at its nominal rate (59.94 for 60). Carrying the remainder
+                        # over made a present count 0 refreshes and a neighbour 2 (a picture repeated, one skipped)
+                        # a few times a second, composed and exclusive alike.
+                        self._refresh_fraction = 0.0
+                    # Without the blank (DXGI cannot tell), a composed swap chain can present at a faster desktop
+                    # monitor's rate: carry the remainder so that several presents share one output refresh.
+                    self._refresh_fraction += elapsed_refreshes
+                    refreshes = max(0, round(self._refresh_fraction))
+                    self._refresh_fraction -= refreshes
                 self._previous = now
             elif self._epoch is None:
                 self._epoch = now
@@ -364,13 +435,23 @@ class D3D11VideoLayer(_gui.QWindow):
                 refreshes = max(0, current - self._refresh_count)
                 self._refresh_count = current
             was_prepared = self.first_frame_prepared
-            if self._startup_ready(now, previous, refresh) and (not self._waiting or self._outgoing_source is not None):
+            if self._startup_ready(now, refreshes) and (not self._waiting or self._outgoing_source is not None):
                 self.presentation_tick.emit(1 if was_prepared else refreshes, refresh)
             composition = self._composition()
             if composition is None:
                 return
             self._draw(composition, self._device.back)
-            self._device.present(self._vsync)
+            try:
+                self._device.present(self._vsync)
+            except OSError as error:
+                if not self._device.exclusive:
+                    raise
+                # A window put over the output takes exclusive full screen away, and the next Present answered
+                # DXGI_ERROR_INVALID_CALL: failing here dropped the layer, the output went black and the video
+                # started again. The composed swap chain on the child window takes over instead.
+                self._fall_back_to_composed(lost=str(error))
+                self._timer.start(0)
+                return
             self._last = composition
             self.frames_drawn += 1
             self.frameSwapped.emit()
@@ -404,14 +485,7 @@ class D3D11VideoLayer(_gui.QWindow):
         if not due:
             return True
         if self._exclusive_tries * EXCLUSIVE_RETRY >= EXCLUSIVE_PATIENCE:
-            # A warning: composed, the picture can lose frames on a busy GPU, and the reason has to reach a log.
-            _LOG.warning("exclusive full screen refused %d times (0x%08X, foreground window: %s): presenting composed",
-                         self._exclusive_tries, self.exclusive_result & 0xFFFFFFFF, _foreground_owner())
-            self._exclusive_wanted = False
-            self._snapshot = self._last = None
-            device.close()
-            self._device = None
-            return False
+            return self._fall_back_to_composed()
         self._exclusive_tries += 1
         self._presents_since_try = 0
         # DXGI answers NOT_CURRENTLY_AVAILABLE while another process owns the foreground window: in SimpleWorship the
@@ -426,7 +500,24 @@ class D3D11VideoLayer(_gui.QWindow):
         if device.exclusive:
             self._snapshot = None  # the scene targets were dropped with the buffers
             _LOG.info("exclusive full screen after %d attempt(s)", self._exclusive_tries)
+        elif self.exclusive_result < 0 and (self.exclusive_result & 0xFFFFFFFF) != 0x887A0022:
+            # Only DXGI_ERROR_NOT_CURRENTLY_AVAILABLE is retried while the output window settles.
+            return self._fall_back_to_composed()
         return True
+
+    def _fall_back_to_composed(self, lost=None):
+        if lost is None:
+            _LOG.warning("exclusive full screen refused after %d attempt(s) (0x%08X, foreground window: %s): "
+                         "presenting composed", self._exclusive_tries, self.exclusive_result & 0xFFFFFFFF,
+                         _foreground_owner())
+        else:
+            _LOG.warning("exclusive full screen lost (%s, foreground window: %s): presenting composed",
+                         lost, _foreground_owner())
+        self._exclusive_wanted = False
+        self._snapshot = self._last = None
+        self._device.close()
+        self._device = None
+        return False
 
     def _fail(self):
         if not self.broken:

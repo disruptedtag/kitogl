@@ -56,6 +56,66 @@ class DeviceTests(unittest.TestCase):
             native.method(device.context, 15, None, native.PTR, native.UINT)(device.context, staging, 0)
         self.assertEqual(pixel, (200, 100, 30, 255))
 
+    def _read_pixel(self, device, target):
+        native = self.native
+
+        class Mapped(ct.Structure):
+            _fields_ = [("data", native.PTR), ("pitch", native.UINT), ("depth", native.UINT)]
+
+        desc = native.TextureDesc(*device.size, 1, 1, native.RGBA8, 1, 0, 3, 0, 0x20000, 0)
+        staging = native.create(device.device, 5, "readback texture", ct.byref(desc), None)
+        self.addCleanup(native.release, staging)
+        native.method(device.context, 47, None, native.PTR, native.PTR)(device.context, staging, target.texture)
+        mapped = Mapped()
+        map_resource = native.method(device.context, 14, native.HR, native.PTR, native.UINT, native.UINT,
+                                     native.UINT, ct.POINTER(Mapped))
+        native.check(map_resource(device.context, staging, 0, 1, 0, ct.byref(mapped)), "readback")
+        try:
+            return tuple(ct.string_at(mapped.data, 4))
+        finally:
+            native.method(device.context, 15, None, native.PTR, native.UINT)(device.context, staging, 0)
+
+    def test_a_retained_overlay_leaves_the_video_side_transparent(self) -> None:
+        # Video fading to Black, interrupted halfway: the retained overlay is black at half coverage, premultiplied,
+        # so the live video drawn under it shows through at half strength.
+        from kitogl import d3d11_layer
+        from kitogl._qt import _gui
+
+        app = _gui.QGuiApplication.instance() or _gui.QGuiApplication([])  # noqa: F841
+        try:
+            device = self.native.Device(0)
+        except OSError as error:
+            self.skipTest(str(error))
+        self.addCleanup(device.close)
+        device.size = (4, 2)
+        layer = d3d11_layer.D3D11VideoLayer.__new__(d3d11_layer.D3D11VideoLayer)
+        layer._device = device
+        red = _gui.QImage(4, 2, _gui.QImage.Format_ARGB32_Premultiplied)
+        red.fill(_gui.QColor(255, 0, 0))
+        target = device.scene_target("overlay-a")
+        for still, expected in ((d3d11_layer.Scene(), (0, 0, 0, 128)), (d3d11_layer.Scene(image=red), (128, 0, 0, 128))):
+            with self.subTest(expected=expected):
+                composition = d3d11_layer.Composition(still, d3d11_layer.Scene(picture=object()), amount=0.5)
+                d3d11_layer.D3D11VideoLayer._draw_overlay(layer, composition, target)
+                pixel = self._read_pixel(device, target)
+                for value, wanted in zip(pixel, expected):
+                    self.assertAlmostEqual(value, wanted, delta=2)
+                # The two screen-sized helpers of the capture are given back at once (66 MB at 4K).
+                self.assertEqual(set(device.targets), {"overlay-a"})
+
+    def test_trimming_gives_back_the_scene_textures(self) -> None:
+        # Screen-sized, and on integrated graphics (the Radeon 610M) they come out of the system's RAM.
+        try:
+            device = self.native.Device(0)
+        except OSError as error:
+            self.skipTest(str(error))
+        self.addCleanup(device.close)
+        device.size = (4, 2)
+        for key in ("incoming", "outgoing", "overlay-a", "snapshot-b"):
+            device.scene_target(key)
+        device.trim()
+        self.assertEqual(device.targets, {})
+
     def _hidden_window(self) -> int:
         from ctypes import wintypes
 
@@ -176,6 +236,208 @@ class LayerTests(unittest.TestCase):
         with mock.patch.object(self.module, "_user32", return_value=user32):
             self.assertEqual(self.real_borrow(77), 55)  # the window to give the foreground back to
         user32.SetForegroundWindow.assert_called_once_with(77)
+
+    def test_interrupted_scene_keeps_its_stills_over_the_live_video(self) -> None:
+        # A full snapshot froze the video on one picture for the whole next transition; starting from whole scenes
+        # instead made the half-mixed picture jump when Logo or a stanza was pressed again in the middle of a fade.
+        layer, module = self.layer, self.module
+        layer._device = mock.Mock()
+        playing = object()
+        video, still = module.Scene(picture=playing), module.Scene(image=object())
+        for source, destination in ((video, still), (still, video)):
+            with self.subTest(source=source):
+                layer._device.reset_mock()
+                layer._snapshot = None
+                layer._last = module.Composition(destination, source, amount=0.5)
+                self.assertTrue(layer.capture_scene())
+                self.assertEqual(layer._snapshot, "overlay-a")
+                self.assertTrue(layer.snapshot_video)  # the caller keeps the video's source alive
+                layer._device.draw_video.assert_not_called()  # the video is not baked into the retained picture
+                # The next transition starts from the retained stills drawn over the video that is still moving.
+                layer.set_picture_source(lambda: playing)
+                layer.set_outgoing_video(None, None)
+                layer.set_scene_transition(None, mock.Mock(kind="fade", direction="left", softness=0.0),
+                                           lambda: 0.0, snapshot=True)
+                self.assertEqual(layer._composition().source, module.Scene(playing, snapshot="overlay-a"))
+
+    def test_two_moving_videos_or_a_push_start_from_whole_scenes(self) -> None:
+        layer, module = self.layer, self.module
+        layer._device = mock.Mock()
+        video, still = module.Scene(picture=object()), module.Scene(image=object())
+        for composition in (module.Composition(video, module.Scene(picture=object()), amount=0.5),
+                            module.Composition(still, video, amount=0.5, effect=2)):
+            with self.subTest(composition=composition):
+                layer._last = composition
+                self.assertFalse(layer.capture_scene())
+        layer._device.scene_target.assert_not_called()
+
+    def test_repeated_capture_before_present_does_not_overwrite_its_source(self) -> None:
+        layer, module = self.layer, self.module
+        layer._device = mock.Mock()
+        for text_only in (False, True):
+            with self.subTest(text_only=text_only):
+                prefix = "text-snapshot" if text_only else "snapshot"
+                source = prefix + "-a"
+                target = prefix + "-b"
+                layer._snapshot = source
+                destination = module.Scene(picture=object()) if text_only else module.Scene(image=object())
+                layer._last = module.Composition(destination, module.Scene(snapshot=source), amount=0.4,
+                                                 effect=1, direction=(-1, 0), text_only=text_only)
+                layer._device.reset_mock()
+                with mock.patch.object(layer, "_draw") as draw:
+                    self.assertTrue(layer.capture_scene())
+                    self.assertTrue(layer.capture_scene())
+                self.assertEqual(layer._device.scene_target.call_args_list, [mock.call(target), mock.call(target)])
+                if text_only:
+                    self.assertEqual(layer._device.mix_text.call_count, 2)
+                else:
+                    self.assertEqual(draw.call_count, 2)
+
+
+    def test_fast_composed_presents_advance_at_the_outputs_refresh_rate(self) -> None:
+        layer, module = self.layer, self.module
+        device = mock.Mock(exclusive=False)
+        device.wait_for_vblank.return_value = False  # DXGI cannot tell the blank: the remainder is carried
+        picture = mock.Mock()
+        composition = module.Composition(module.Scene(picture))
+        screen = mock.Mock()
+        screen.refreshRate.return_value = 60.0
+        advances = []
+        layer.presentation_tick.connect(lambda count, rate: advances.append(count))
+        layer._device = device
+
+        # The desktop running at 180 Hz can let a swap chain on the 60 Hz TV present three times per TV refresh.
+        with mock.patch.object(layer, "isExposed", return_value=True), \
+                mock.patch.object(layer, "screen", return_value=screen), \
+                mock.patch.object(layer, "_prepare_device"), mock.patch.object(layer, "_try_exclusive"), \
+                mock.patch.object(layer, "_composition", return_value=composition), mock.patch.object(layer, "_draw"), \
+                mock.patch.object(module.time, "perf_counter") as now:
+            for index in range(181):
+                now.return_value = index / 180
+                layer._render()
+        self.assertFalse(layer.broken)
+        self.assertEqual(sum(advances), 61)
+
+    def test_a_composed_chain_presents_once_per_vertical_blank_of_its_monitor(self) -> None:
+        # The TV said 60 Hz and ran at 59.94: carrying the remainder from one present to the next made a present
+        # count 0 or 2 refreshes now and then (a repeated or a skipped picture on the screen). Woken by the TV's own
+        # vertical blank, every present is one refresh, whatever the jitter of the wake-up.
+        layer, module = self.layer, self.module
+        device = mock.Mock(swap_flags=1, exclusive=False)
+        device.wait_for_vblank.return_value = True
+        layer._device = device
+        composition = module.Composition(module.Scene(picture=object()))
+        screen = mock.Mock()
+        screen.refreshRate.return_value = 60.0
+        advances = []
+        layer.presentation_tick.connect(lambda count, rate: advances.append(count))
+        jitter = (0.0, 0.0008, -0.0006, 0.0003, -0.0009)
+        with mock.patch.object(layer, "isExposed", return_value=True), \
+                mock.patch.object(layer, "screen", return_value=screen), \
+                mock.patch.object(layer, "_prepare_device"), mock.patch.object(layer, "_try_exclusive"), \
+                mock.patch.object(layer, "_composition", return_value=composition), mock.patch.object(layer, "_draw"), \
+                mock.patch.object(layer._timer, "start") as timer, mock.patch.object(module.time, "perf_counter") as now:
+            for index in range(1200):
+                now.return_value = index / 59.94 + jitter[index % len(jitter)]
+                layer._render()
+        self.assertFalse(layer.broken)
+        self.assertEqual(device.wait_for_vblank.call_count, 1200)
+        self.assertEqual(set(advances), {1})
+        self.assertEqual(timer.call_args.args[0], 0)  # the blank is the pacing: no timer aimed between refreshes
+
+    def test_exclusive_presents_count_one_refresh_each_and_do_not_wait_twice(self) -> None:
+        # Measured on the Samsung in exclusive mode: intervals of 17.5 and then 15.5 ms counted 2 and 0 refreshes.
+        layer, module = self.layer, self.module
+        device = mock.Mock(swap_flags=0, exclusive=True)
+        layer._device = device
+        screen = mock.Mock()
+        screen.refreshRate.return_value = 60.0
+        advances = []
+        layer.presentation_tick.connect(lambda count, rate: advances.append(count))
+        jitter = (0.0, 0.0008, -0.0012, 0.0003, -0.0009)
+        with mock.patch.object(layer, "isExposed", return_value=True), \
+                mock.patch.object(layer, "screen", return_value=screen), \
+                mock.patch.object(layer, "_prepare_device"), mock.patch.object(layer, "_try_exclusive"), \
+                mock.patch.object(layer, "_composition",
+                                  return_value=module.Composition(module.Scene(picture=object()))), \
+                mock.patch.object(layer, "_draw"), mock.patch.object(layer._timer, "start"), \
+                mock.patch.object(module.time, "perf_counter") as now:
+            for index in range(1200):
+                now.return_value = index / 59.94 + jitter[index % len(jitter)]
+                layer._render()
+        device.wait_for_vblank.assert_not_called()  # Present waits for it in exclusive mode
+        self.assertEqual(device.present.call_count, 1200)
+        self.assertEqual(set(advances), {1})
+
+    def test_a_60_hz_startup_releases_the_first_picture_with_fast_composed_presents(self) -> None:
+        layer, module = self.layer, self.module
+        layer.first_frame_prepared = True
+        layer._device = mock.Mock(exclusive=False)
+        layer._device.wait_for_vblank.return_value = False  # fast composed presents with no blank to wait for
+        picture = mock.Mock()
+        composition = module.Composition(module.Scene(picture))
+        screen = mock.Mock()
+        screen.refreshRate.return_value = 60.0
+        layer.presentation_tick.connect(lambda count, rate: advances.append(count))
+        advances = []
+
+        with mock.patch.object(layer, "isExposed", return_value=True), \
+                mock.patch.object(layer, "screen", return_value=screen), \
+                mock.patch.object(layer, "_prepare_device"), mock.patch.object(layer, "_try_exclusive"), \
+                mock.patch.object(layer, "_composition", return_value=composition), mock.patch.object(layer, "_draw"), \
+                mock.patch.object(module.time, "perf_counter") as now:
+            for index in range(7):
+                now.return_value = index / 180
+                layer._render()
+        self.assertFalse(layer.first_frame_prepared)
+        self.assertEqual(sum(advances), 1)
+
+    def test_losing_exclusive_full_screen_goes_on_composed_without_failing(self) -> None:
+        # A window put over the output took exclusive full screen away and the next Present failed with
+        # DXGI_ERROR_INVALID_CALL: the layer failed, the output flashed black and the video started again.
+        layer, module = self.layer, self.module
+        screen = mock.Mock()
+        screen.refreshRate.return_value = 60.0
+        failed = []
+        layer.failed.connect(lambda: failed.append(True))
+        for how in ("present", "state"):
+            with self.subTest(how=how):
+                layer.set_exclusive(True)
+                device = mock.Mock(exclusive=True, swap_flags=0)
+                device.is_exclusive.return_value = how != "state"
+                if how == "present":
+                    device.present.side_effect = OSError("DXGI Present failed (0x887A0001)")
+                layer._device = device
+
+                def composed():
+                    if layer._device is None:  # what the real one makes: a composed swap chain on the child
+                        layer._device = mock.Mock(exclusive=False, swap_flags=1)
+
+                with mock.patch.object(layer, "isExposed", return_value=True), \
+                        mock.patch.object(layer, "screen", return_value=screen), \
+                        mock.patch.object(layer, "_prepare_device", side_effect=composed), \
+                        mock.patch.object(layer, "_try_exclusive", return_value=True), \
+                        mock.patch.object(layer, "_composition",
+                                          return_value=module.Composition(module.Scene(picture=object()))), \
+                        mock.patch.object(layer, "_draw"), mock.patch.object(layer._timer, "start"):
+                    layer._render()
+                self.app.processEvents()
+                self.assertFalse(layer.broken)
+                self.assertEqual(failed, [])
+                device.close.assert_called_once_with()
+                self.assertFalse(layer._exclusive_target())  # composed from now on, on the child window
+
+    def test_failed_exclusive_switch_falls_back_without_retrying(self) -> None:
+        layer = self.layer
+        layer.set_exclusive(True)
+        device = mock.Mock(exclusive=False, swap_flags=0)
+        device.enter_exclusive.return_value = 0x80004005 - (1 << 32)  # E_FAIL on the RTX 2060 SUPER
+        layer._device = device
+
+        self.assertFalse(layer._try_exclusive())
+        device.enter_exclusive.assert_called_once_with()
+        device.close.assert_called_once_with()
+        self.assertFalse(layer._exclusive_target())
 
     def test_refused_exclusive_is_tried_again_then_given_up_for_a_composed_child(self) -> None:
         layer, module = self.layer, self.module

@@ -40,11 +40,17 @@ appeared:
   for good to a composed swap chain on its own child window. Entering costs about 0.3 s of black.
   DXGI also refuses it while another process owns the foreground window (an application's control window in another
   process, for example): the layer's window takes the foreground for the switch only and gives it straight back, so
-  that process has to call `AllowSetForegroundWindow(<this process id>)` beforehand (0.2.1).
-- **Three queued frames** (four buffers) when composed, with the frame-latency wait handle.
+  that process has to call `AllowSetForegroundWindow(<this process id>)` beforehand (0.2.1). A window put over the
+  output takes exclusive mode away: the layer goes on composed, without failing (0.2.2).
+- **Three queued frames** (four buffers) when composed, with the frame-latency wait handle. Composed, each picture is
+  presented right after the vertical blank of the monitor the swap chain is on, so a desktop at another refresh rate
+  does not pace it (0.2.2).
+- **Interrupted transitions**: the next one starts from what is on the screen. With a video on one side only the
+  stills are retained (as an overlay with alpha) and the video keeps moving under them (0.2.2).
 - **Overlay without copies**: Qt's premultiplied ARGB32 is uploaded as B8G8R8A8, read by address.
 
-Measured only on the Radeon 610M (Windows 11, 4K60 HDMI). Every failure emits `failed`.
+Measured on the Radeon 610M (Windows 11, 4K60 HDMI) and an RTX 2060 SUPER (1080p60 TV next to a 180 Hz monitor).
+Every failure emits `failed`.
 
 ## Requirements
 
@@ -57,7 +63,7 @@ Measured only on the Radeon 610M (Windows 11, 4K60 HDMI). Every failure emits `f
 From a release. Each release's notes give the wheel's SHA-256; add it as `#sha256=...` to the URL and pip checks it:
 
 ```text
-pip install "kitogl @ https://github.com/disruptedtag/kitogl/releases/download/v0.2.1/kitogl-0.2.1-py3-none-any.whl"
+pip install "kitogl @ https://github.com/disruptedtag/kitogl/releases/download/v0.2.2/kitogl-0.2.2-py3-none-any.whl"
 ```
 
 ## Use

@@ -456,6 +456,24 @@ class Device:
     def wait_for_frame(self):
         return self.frame_ready_handle is None or self.wait(self.frame_ready_handle, 50, False) == 0
 
+    def wait_for_vblank(self):
+        """Blocks until the vertical blank of the monitor that shows the swap chain; False when DXGI cannot tell.
+
+        A composed swap chain is not paced by the monitor it is on: with a 180 Hz desktop and a 60 Hz TV it presented
+        at 180 Hz, and a timer aimed between the TV's refreshes drifted against them, so the TV showed a repeated
+        picture 5 to 17 times a second. Presenting right after the TV's own vertical blank gives each picture one
+        whole refresh to reach the desktop compositor.
+        """
+        if not self.swap:
+            return False
+        output = PTR()
+        if method(self.swap, 15, HR, OUT)(self.swap, ct.byref(output)) < 0 or not output:
+            return False
+        try:
+            return method(output, 10, HR)(output) >= 0
+        finally:
+            release(output)
+
     def enter_exclusive(self):
         """Asks DXGI for exclusive full screen on the window's monitor; returns the HRESULT.
 
@@ -494,11 +512,18 @@ class Device:
 
     def scene_target(self, key):
         if key not in self.targets:
-            format_ = RGBA8 if key.startswith("text-snapshot") else RGB10
+            # Retained text and overlays need a whole alpha channel; RGB10's has two bits.
+            format_ = RGBA8 if key.startswith(("text-snapshot", "overlay")) else RGB10
             desc = TextureDesc(*self.size, 1, 1, format_, 1, 0, 0, BIND_SHADER | BIND_TARGET, 0, 0)
             texture = create(self.device, 5, "scene texture", ct.byref(desc), None)
             self.targets[key] = Target(self.device, texture, sampled=True)
         return self.targets[key]
+
+    def drop_target(self, key):
+        """Gives back a scene texture that is not needed any more (Direct3D frees it once the GPU is done with it)."""
+        target = self.targets.pop(key, None)
+        if target is not None:
+            target.close()
 
     def bind(self, target, *, clear=False, opaque=False):
         self.set_srvs(self.context, 0, 5, (PTR * 5)())
@@ -725,6 +750,10 @@ class Device:
         self.images.clear()
         self.videos.clear()
         self.software.clear()
+        # The mixing and retained-scene textures are screen-sized (33 MB each at 4K) and, on integrated graphics,
+        # come out of the system's RAM: nothing reads them once the layer is idle (it forgets its snapshot first).
+        for key in list(self.targets):
+            self.drop_target(key)
 
     def close(self):
         self.leave_exclusive()  # DXGI must not release a swap chain that is still full screen
