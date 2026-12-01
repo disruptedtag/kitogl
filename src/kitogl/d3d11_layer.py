@@ -124,6 +124,7 @@ class D3D11VideoLayer(_gui.QWindow):
         # composed swap chain on its own child window for good (never a mode switch in the middle of a video).
         self._exclusive_wanted = False
         self.exclusive_result = 0  # DXGI's answer to the last attempt
+        self.exclusive_lost = False  # it was granted and then taken away: the caller need not ask again there
         self._exclusive_tries = 0
         self._presents_since_try = 0
         self._rate = 60.0
@@ -403,9 +404,6 @@ class D3D11VideoLayer(_gui.QWindow):
                 return
             if not self._try_exclusive():
                 self._prepare_device()  # refused for good: a composed swap chain on the child window
-            elif self._device.exclusive and not self._device.is_exclusive():
-                self._fall_back_to_composed(lost="another window took the screen")
-                self._prepare_device()
             # Composed, the swap chain is paced by the desktop compositor, not by the monitor it is on: wait for that
             # monitor's vertical blank instead. Exclusive, Present itself waits for it.
             locked = self._vsync and (self._device.exclusive or self._device.wait_for_vblank())
@@ -513,6 +511,7 @@ class D3D11VideoLayer(_gui.QWindow):
         else:
             _LOG.warning("exclusive full screen lost (%s, foreground window: %s): presenting composed",
                          lost, _foreground_owner())
+            self.exclusive_lost = True
         self._exclusive_wanted = False
         self._snapshot = self._last = None
         self._device.close()

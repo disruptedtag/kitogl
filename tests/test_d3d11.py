@@ -400,7 +400,7 @@ class LayerTests(unittest.TestCase):
         screen.refreshRate.return_value = 60.0
         failed = []
         layer.failed.connect(lambda: failed.append(True))
-        for how in ("present", "state"):
+        for how in ("present",):
             with self.subTest(how=how):
                 layer.set_exclusive(True)
                 device = mock.Mock(exclusive=True, swap_flags=0)
@@ -426,6 +426,27 @@ class LayerTests(unittest.TestCase):
                 self.assertEqual(failed, [])
                 device.close.assert_called_once_with()
                 self.assertFalse(layer._exclusive_target())  # composed from now on, on the child window
+                self.assertTrue(layer.exclusive_lost)  # the application can skip the next attempt there
+
+    def test_a_full_screen_state_that_reads_windowed_does_not_rebuild_the_swap_chain(self) -> None:
+        # Right after the switch GetFullscreenState answered FALSE while Present still worked (RTX 2060 SUPER):
+        # rebuilding the swap chain on that answer put a second black flash on the TV when the output came on.
+        layer, module = self.layer, self.module
+        screen = mock.Mock()
+        screen.refreshRate.return_value = 60.0
+        device = mock.Mock(exclusive=True, swap_flags=0)
+        device.is_exclusive.return_value = False
+        layer._device = device
+        with mock.patch.object(layer, "isExposed", return_value=True), \
+                mock.patch.object(layer, "screen", return_value=screen), \
+                mock.patch.object(layer, "_prepare_device"), \
+                mock.patch.object(layer, "_try_exclusive", return_value=True), \
+                mock.patch.object(layer, "_composition",
+                                  return_value=module.Composition(module.Scene(picture=object()))), \
+                mock.patch.object(layer, "_draw"), mock.patch.object(layer._timer, "start"):
+            layer._render()
+        device.close.assert_not_called()
+        device.present.assert_called_once_with(True)
 
     def test_failed_exclusive_switch_falls_back_without_retrying(self) -> None:
         layer = self.layer

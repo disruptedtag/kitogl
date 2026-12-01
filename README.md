@@ -41,7 +41,8 @@ appeared:
   DXGI also refuses it while another process owns the foreground window (an application's control window in another
   process, for example): the layer's window takes the foreground for the switch only and gives it straight back, so
   that process has to call `AllowSetForegroundWindow(<this process id>)` beforehand (0.2.1). A window put over the
-  output takes exclusive mode away: the layer goes on composed, without failing (0.2.2).
+  output takes exclusive mode away: the layer goes on composed, without failing (0.2.2), and says so
+  (`exclusive_lost`), so that an application need not ask for it again on that screen (0.2.3).
 - **Three queued frames** (four buffers) when composed, with the frame-latency wait handle. Composed, each picture is
   presented right after the vertical blank of the monitor the swap chain is on, so a desktop at another refresh rate
   does not pace it (0.2.2).
@@ -63,7 +64,7 @@ Every failure emits `failed`.
 From a release. Each release's notes give the wheel's SHA-256; add it as `#sha256=...` to the URL and pip checks it:
 
 ```text
-pip install "kitogl @ https://github.com/disruptedtag/kitogl/releases/download/v0.2.2/kitogl-0.2.2-py3-none-any.whl"
+pip install "kitogl @ https://github.com/disruptedtag/kitogl/releases/download/v0.2.3/kitogl-0.2.3-py3-none-any.whl"
 ```
 
 ## Use
