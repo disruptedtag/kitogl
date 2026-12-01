@@ -118,6 +118,12 @@ class LayerTests(unittest.TestCase):
         self.layer = d3d11_layer.D3D11VideoLayer(_Holder(self.parent))
         self.addCleanup(self.layer.destroy)
         self.layer.resize(64, 64)
+        # The tests must never move the real foreground window.
+        self.real_borrow = d3d11_layer._borrow_foreground
+        for name, value in (("_borrow_foreground", None), ("_give_back_foreground", None)):
+            patcher = mock.patch.object(d3d11_layer, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_exclusive_swap_chain_is_on_the_top_level_window(self) -> None:
         layer = self.layer
@@ -129,6 +135,47 @@ class LayerTests(unittest.TestCase):
                 layer._prepare_device()
                 device_class.assert_called_once_with(hwnd, waitable=waitable)
             layer._device = None
+
+    def test_the_foreground_is_borrowed_for_the_switch_and_given_back(self) -> None:
+        # DXGI refused exclusive full screen (NOT_CURRENTLY_AVAILABLE) every time while the control window of another
+        # process owned the foreground; the output stayed composed and lost ~29% of its frames.
+        layer, module = self.layer, self.module
+        layer.set_exclusive(True)
+        order = []
+        device = mock.Mock(exclusive=False, swap_flags=0)
+        device.enter_exclusive.side_effect = lambda: order.append("enter") or 0
+        layer._device = device
+        with mock.patch.object(module, "_borrow_foreground", side_effect=lambda hwnd: order.append(("borrow", hwnd))
+                               or 1234) as borrow, \
+                mock.patch.object(module, "_give_back_foreground",
+                                  side_effect=lambda window: order.append(("give back", window))):
+            layer._try_exclusive()
+        borrow.assert_called_once_with(layer._top_level)
+        self.assertEqual(order, [("borrow", layer._top_level), "enter", ("give back", 1234)])
+
+    def test_borrowing_does_nothing_when_this_process_has_the_foreground(self) -> None:
+        import ctypes
+        import os
+
+        user32 = mock.Mock()
+        user32.GetForegroundWindow.return_value = 55
+
+        def owner(window, pid):
+            ctypes.cast(pid, ctypes.POINTER(ctypes.c_ulong))[0] = os.getpid()
+
+        user32.GetWindowThreadProcessId.side_effect = owner
+        with mock.patch.object(self.module, "_user32", return_value=user32):
+            self.assertIsNone(self.real_borrow(77))
+        user32.SetForegroundWindow.assert_not_called()
+
+        def other_owner(window, pid):
+            ctypes.cast(pid, ctypes.POINTER(ctypes.c_ulong))[0] = os.getpid() + 1
+
+        user32.GetWindowThreadProcessId.side_effect = other_owner
+        user32.SetForegroundWindow.return_value = 1
+        with mock.patch.object(self.module, "_user32", return_value=user32):
+            self.assertEqual(self.real_borrow(77), 55)  # the window to give the foreground back to
+        user32.SetForegroundWindow.assert_called_once_with(77)
 
     def test_refused_exclusive_is_tried_again_then_given_up_for_a_composed_child(self) -> None:
         layer, module = self.layer, self.module

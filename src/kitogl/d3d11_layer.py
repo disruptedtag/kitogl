@@ -16,6 +16,60 @@ EXCLUSIVE_RETRY = 6  # presents between attempts at exclusive full screen (100 m
 EXCLUSIVE_PATIENCE = 60  # presents before the layer gives up on it (one second at 60 Hz)
 
 
+def _user32():
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    return user32
+
+
+def _borrow_foreground(hwnd):
+    """Makes `hwnd` the foreground window when another process owns it; returns that window, to give it back."""
+    import ctypes
+    import os
+    from ctypes import wintypes
+
+    try:
+        user32 = _user32()
+        foreground = user32.GetForegroundWindow()
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(foreground, ctypes.byref(pid))
+        if not foreground or pid.value == os.getpid() or not user32.SetForegroundWindow(hwnd):
+            return None
+        return foreground
+    except (OSError, AttributeError):
+        return None
+
+
+def _give_back_foreground(window):
+    if window:
+        try:
+            _user32().SetForegroundWindow(window)
+        except (OSError, AttributeError):
+            pass
+
+
+def _foreground_owner():
+    """Which process owns the foreground window (`this process` or a process id), for the log."""
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        user32 = ctypes.WinDLL("user32")
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
+        import os
+
+        return "this process" if pid.value == os.getpid() else f"process {pid.value}"
+    except (OSError, AttributeError):
+        return "unknown"
+
+
 class Scene(NamedTuple):
     picture: object = None
     image: object = None
@@ -350,7 +404,9 @@ class D3D11VideoLayer(_gui.QWindow):
         if not due:
             return True
         if self._exclusive_tries * EXCLUSIVE_RETRY >= EXCLUSIVE_PATIENCE:
-            _LOG.info("exclusive full screen refused (0x%08X): presenting composed", self.exclusive_result & 0xFFFFFFFF)
+            # A warning: composed, the picture can lose frames on a busy GPU, and the reason has to reach a log.
+            _LOG.warning("exclusive full screen refused %d times (0x%08X, foreground window: %s): presenting composed",
+                         self._exclusive_tries, self.exclusive_result & 0xFFFFFFFF, _foreground_owner())
             self._exclusive_wanted = False
             self._snapshot = self._last = None
             device.close()
@@ -358,7 +414,15 @@ class D3D11VideoLayer(_gui.QWindow):
             return False
         self._exclusive_tries += 1
         self._presents_since_try = 0
-        self.exclusive_result = device.enter_exclusive()
+        # DXGI answers NOT_CURRENTLY_AVAILABLE while another process owns the foreground window: in SimpleWorship the
+        # control window (its own process) always did, and the output stayed composed and lost frames. The layer's
+        # window takes the foreground for the switch only and gives it straight back; the process that had it has to
+        # allow that (AllowSetForegroundWindow). Once exclusive, losing the foreground did not end it (measured).
+        previous = _borrow_foreground(self._top_level)
+        try:
+            self.exclusive_result = device.enter_exclusive()
+        finally:
+            _give_back_foreground(previous)
         if device.exclusive:
             self._snapshot = None  # the scene targets were dropped with the buffers
             _LOG.info("exclusive full screen after %d attempt(s)", self._exclusive_tries)
