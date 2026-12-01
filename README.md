@@ -25,6 +25,24 @@ spend most of a 4K background's time converting and shrinking pictures.
 
 It does not decode. Hand it pictures from PyAV or anything else that gives plane addresses (see `kitogl.picture`).
 
+## Direct3D 11 on Windows (0.2.0)
+
+`kitogl.d3d11_layer.D3D11VideoLayer` has the same compositor interface and draws through a Direct3D 11 flip swap chain
+instead of OpenGL. It reads decoder-owned D3D11 textures (NV12 or P010, 10-bit included) through their shared handle,
+so a hardware-decoded picture never comes back to memory, and it also takes CPU planes. Written for the AMD Radeon
+610M, where the OpenGL path could not keep a 4K60 video moving and flashed green whenever a full-screen GL surface
+appeared:
+
+- **Exclusive full screen** with VSync (`set_exclusive(True)`): composed by the desktop window manager, a 4K output
+  lost frames whenever DWM missed a refresh (so did VLC's); exclusive, none were lost. DXGI grants it only to the
+  top-level window's swap chain without the frame-latency waitable object, so in that mode the layer presents on its
+  parent window. Refused (`NOT_CURRENTLY_AVAILABLE` comes now and then), it asks again for one second, then goes back
+  for good to a composed swap chain on its own child window. Entering costs about 0.3 s of black.
+- **Three queued frames** (four buffers) when composed, with the frame-latency wait handle.
+- **Overlay without copies**: Qt's premultiplied ARGB32 is uploaded as B8G8R8A8, read by address.
+
+Measured only on the Radeon 610M (Windows 11, 4K60 HDMI). Every failure emits `failed`.
+
 ## Requirements
 
 - Python 3.8 or newer, and PySide6 or PySide2. KitoGL uses whichever the application already imported
@@ -36,7 +54,7 @@ It does not decode. Hand it pictures from PyAV or anything else that gives plane
 From a release. Each release's notes give the wheel's SHA-256; add it as `#sha256=...` to the URL and pip checks it:
 
 ```text
-pip install "kitogl @ https://github.com/disruptedtag/kitogl/releases/download/v0.1.1/kitogl-0.1.1-py3-none-any.whl"
+pip install "kitogl @ https://github.com/disruptedtag/kitogl/releases/download/v0.2.0/kitogl-0.2.0-py3-none-any.whl"
 ```
 
 ## Use

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "kitogl"
 dynamic = ["version"]
-description = "An OpenGL 2.1 / ES 2 video compositor for PySide6 and PySide2: YUV to RGB, cover, box-filtered shrinking, overlay and scene transitions."
+description = "An OpenGL 2.1 / ES 2 (and Direct3D 11 on Windows) video compositor for PySide6 and PySide2: YUV to RGB, cover, box-filtered shrinking, overlay and scene transitions."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.8"
